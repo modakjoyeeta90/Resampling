@@ -17,9 +17,8 @@ jackknife_bias <- function(x) {
 }
 
 # (i) Performance of JK bias estimator at n=30 and n=200
-# Performance = Avg JK bias, Simulated true bias, RMSE
 study <- function(n, R=1000){
-  true.theta <- exp(4)          # g(mu) = exp(mu^2) at mu=2
+  true.theta <- exp(4)         
   bias.est   <- numeric(R)
   true.bias  <- numeric(R)
   for(r in 1:R){
@@ -81,27 +80,23 @@ legend("topright",
 
 library(boot)
 # ============================================================
-# FULL CODE: Q2 and Q3 (CORRECTED, CONSISTENT)
+# FULL CODE: Q2 and Q3
 # ============================================================
 set.seed(123)
-lambda <- 2          # true mean of T (given, known population value)
+lambda <- 2          
 B      <- 1000
 alpha  <- 0.05
 true_median <- lambda * log(2)
 cat("True median of Exp(mean=2):", round(true_median, 4), "\n\n")
 
-# ============================================================
-# Simulation: behavior of S_hat(theta_hat_1/2) across many samples
-# T ~ Exp(mean = lambda = 2), n = 30
-# ============================================================
 
 set.seed(123)
 lambda <- 2
 n      <- 30
-R      <- 1000              # number of simulation repetitions
+R      <- 1000             
 
 true_median <- lambda * log(2)
-true_S      <- exp(-true_median / lambda)   # = 0.5
+true_S      <- exp(-true_median / lambda)   
 
 S_hat_vals     <- numeric(R)
 theta_hat_vals <- numeric(R)
@@ -128,9 +123,6 @@ variance_comparison <- function(n) {
   S_est     <- exp(-theta_hat / lambda)
   
   # --- DELTA METHOD ---
-  # Var(theta_hat) via asymptotic median formula, using TRUE lambda
-  # f(true median) = (1/lambda) * exp(-log2) = 1/(2*lambda)
-  # Var(median) = 1/(4n f^2) = lambda^2/n
   var_median <- (lambda^2) / n
   dS_dtheta  <- (-1 / lambda) * exp(-theta_hat / lambda)
   var_delta  <- (dS_dtheta^2) * var_median
@@ -150,11 +142,10 @@ variance_comparison <- function(n) {
 }
 
 variance_comparison(20)
-variance_comparison(30)
 variance_comparison(100)
 
 # ============================================================
-# Q2(ii): CONFIDENCE INTERVALS OF theta_hat_1/2 (the median itself) at n=30
+# Q2(ii): CONFIDENCE INTERVALS 
 # ============================================================
 cat("============================================================\n")
 cat("Q2(ii): CONFIDENCE INTERVALS OF theta_hat_1/2 (n=30)\n")
@@ -175,7 +166,6 @@ boot_medians <- replicate(B, {
 se_boot <- sd(boot_medians)
 
 # --- (a) DELTA METHOD CI for theta_hat ---
-# Var(theta_hat) = lambda^2 / n  (asymptotic variance of median for Exp(mean=lambda))
 se_delta <- sqrt((lambda^2) / n)
 ci_delta <- c(theta_hat - qnorm(0.975) * se_delta,
               theta_hat + qnorm(0.975) * se_delta)
@@ -187,8 +177,6 @@ ci_hybrid <- c(theta_hat - qnorm(0.975) * se_boot,
 cat("(b) Hybrid Bootstrap CI      : [", round(ci_hybrid[1],4), ",", round(ci_hybrid[2],4), "]\n")
 
 # --- (c) BOOTSTRAP-t CI ---
-# studentize each resample by ITS OWN delta-method SE
-# lambda_b = mean(x_b) is the resample's MLE of the mean, used as plug-in scale
 boot_t_stats <- replicate(B, {
   x_b      <- sample(x, n, replace = TRUE)
   theta_b  <- median(x_b)
@@ -220,11 +208,7 @@ cat("\nTrue median =", round(true_median,4), "-- check which CIs contain it\n\n"
 
 # ============================================================
 # QUESTION 3: NOISY OBSERVATIONS
-# T_tilde = max(0, T + N(2, 0.5))   (mean=2, variance=0.5)
-# Q3 asks specifically about S_hat(t) [NOT theta_hat itself --
-# Q2(ii) was about the median; Q3 reverts to the survival-probability
-# estimand from Q2(i)]: S_hat(theta_hat_1/2) = exp(-median(T_tilde)/lambda)
-# Compare large-sample normal vs parametric vs non-parametric bootstrap
+# T_tilde = max(0, T + N(2, 0.5))   
 # ============================================================
 
 cat("============================================================\n")
@@ -234,14 +218,12 @@ cat("============================================================\n\n")
 set.seed(123)
 n <- 30
 
-true_S <- exp(-true_median / lambda)   # = 0.5, true survival prob at true median
+true_S <- exp(-true_median / lambda)   
 
 # Generate noisy observations
 T_clean <- rexp(n, rate = 1/lambda)
 T_tilde <- pmax(0, T_clean + rnorm(n, mean = 2, sd = sqrt(0.5)))
 
-# Estimator: SAME form as Q2 -- S_hat = exp(-median(T_tilde)/lambda)
-# lambda is the TRUE known mean of T (=2); noise is a separate measurement issue
 theta_hat_noisy <- median(T_tilde)
 S_hat_noisy     <- exp(-theta_hat_noisy / lambda)
 
@@ -249,7 +231,6 @@ cat("Sample median of T_tilde :", round(theta_hat_noisy, 4), "\n")
 cat("S_hat(theta_hat) (noisy) :", round(S_hat_noisy, 4), "\n")
 cat("True S(true median)      :", round(true_S, 4), "\n\n")
 
-# Large-sample SE via delta method (using the noisy-sample median plug-in)
 var_median_noisy <- (lambda^2) / n
 dS_dtheta_noisy  <- (-1/lambda) * exp(-theta_hat_noisy/lambda)
 se_ls            <- sqrt((dS_dtheta_noisy^2) * var_median_noisy)
@@ -257,8 +238,6 @@ se_ls            <- sqrt((dS_dtheta_noisy^2) * var_median_noisy)
 normal_sample <- rnorm(B, mean = S_hat_noisy, sd = se_ls)
 
 # --- (i) PARAMETRIC BOOTSTRAP ---
-# Resample from Exp(rate=1/lambda) [TRUE model for clean T], re-add noise,
-# recompute S_hat the same way
 boot_S_param <- replicate(B, {
   T_b       <- rexp(n, rate = 1/lambda)
   T_b_noisy <- pmax(0, T_b + rnorm(n, mean = 2, sd = sqrt(0.5)))
@@ -270,7 +249,6 @@ cat("  Mean S_hat :", round(mean(boot_S_param), 4), "\n")
 cat("  SD         :", round(sd(boot_S_param), 4), "\n\n")
 
 # --- (ii) NON-PARAMETRIC BOOTSTRAP ---
-# Resample directly from observed noisy T_tilde
 boot_S_nonparam <- replicate(B, {
   T_b <- sample(T_tilde, n, replace = TRUE)
   exp(-median(T_b) / lambda)
@@ -350,7 +328,7 @@ T_boot_var <- numeric(R)
 T_med_vals <- numeric(R)
 
 for(i in 1:R){
-  T_s           <- rlogis(N, location=0, scale=1)  # fresh population
+  T_s           <- rlogis(N, location=0, scale=1)  
   T_med_vals[i] <- median(T_s)
   
   T_loo_r       <- sapply(1:N, function(j) median(T_s[-j]))
@@ -421,9 +399,8 @@ ci_corr(data_a, 0.7)
 cat("=== (b) Mixture, true rho = 0.7509 ===\n")
 set.seed(42)
 
-# FIX: draw component membership per-observation (correct mixture sampling)
 n_total <- 30
-comp    <- rbinom(n_total, 1, 0.7)          # 1 = component 1, 0 = component 2
+comp    <- rbinom(n_total, 1, 0.7)         
 n1      <- sum(comp)
 n2      <- n_total - n1
 
@@ -431,7 +408,6 @@ data_b <- rbind(
   mvrnorm(n1, c(0,0), matrix(c(1, 0.7, 0.7, 1), 2, 2)),
   mvrnorm(n2, c(3,3), matrix(c(1,-0.7,-0.7, 1), 2, 2))
 )
-# Shuffle rows so components are not in blocks
 data_b <- data_b[sample(n_total), ]
 ci_corr(data_b, 0.7509)
 
@@ -448,9 +424,9 @@ Sxx  <- sum((x - xbar)^2)
 
 err_list <- list(
   "(i)   N(0,1)"          = rnorm(n),
-  "(ii)  N(0,x^2)"        = rnorm(n, sd=x),          # heteroscedastic
+  "(ii)  N(0,x^2)"        = rnorm(n, sd=x),          
   "(iii) Beta(0.5,0.5)"   = rbeta(n, 0.5, 0.5) - 0.5,
-  "(iv)  Mixture"         = ifelse(                   # (7/15)N(0,16)+(8/15)centred Exp(1)
+  "(iv)  Mixture"         = ifelse(                   
     runif(n) < 7/15,
     rnorm(n, 0, 4),
     rexp(n) - 1)
@@ -464,7 +440,7 @@ for(nm in names(err_list)) {
   e    <- y - yhat
   h    <- 1/n + (x-xbar)^2/Sxx
   
-  # (a) Delete-1 Jackknife: refit leaving obs i out
+  # (a) Delete-1 Jackknife: 
   b1_jk <- sapply(1:n, function(i) {
     xi <- x[-i]; yi <- y[-i]
     xbi <- mean(xi)
@@ -472,10 +448,8 @@ for(nm in names(err_list)) {
   })
   se_jk <- sqrt(((n-1)/n) * sum((b1_jk - mean(b1_jk))^2))
   
-  # (b) Wu's Jackknife: uses leverage-adjusted residuals
-  # beta1_(i) ≈ beta1 - (xi - xbar)*e_tilde_i / Sxx
-  # where e_tilde_i = e_i / (1 - h_ii)  [internally studentized]
-  e_tilde <- e / (1 - h)
+  # (b) Wu's Jackknife:
+   e_tilde <- e / (1 - h)
   b1_wu   <- b1 - (x - xbar) * e_tilde / Sxx
   se_wu   <- sqrt(((n-1)/n) * sum((b1_wu - mean(b1_wu))^2))
   
@@ -489,8 +463,6 @@ for(nm in names(err_list)) {
   se_pair <- sd(b1_pair)
   
   # (d) Residual bootstrap: fix x, resample residuals
-  # Valid under homoscedasticity (i); shown here for ALL cases to compare empirically
-  # Under heteroscedasticity (ii)-(iv) this will underestimate SE — that's the point
   b1_res <- replicate(499, {
     ystar <- yhat + sample(e, n, replace=TRUE)
     sum((x-xbar)*(ystar-mean(ystar))) / Sxx
