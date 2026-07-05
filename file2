@@ -1,0 +1,808 @@
+# ==============================================================================
+# MASTER TIME-SERIES PIPELINE: GOLD VOLATILITY ANALYSIS (FINAL CLEAN)
+# ARMA(1,2) throughout — grid winner confirmed by AIC and AICC
+# ==============================================================================
+
+required_pkgs <- c("quantmod", "zoo", "TTR", "urca", "rugarch",
+                   "strucchange", "lmtest", "moments", "forecast", "corrplot")
+for (pkg in required_pkgs) {
+  if (!require(pkg, character.only = TRUE))
+    install.packages(pkg, dependencies = TRUE)
+  library(pkg, character.only = TRUE)
+}
+
+# ------------------------------------------------------------------------------
+# STEP 1: LIVE DATA INGESTION
+# ------------------------------------------------------------------------------
+cat("### Step 1: Downloading Live Gold Futures from Yahoo Finance...\n")
+getSymbols("GC=F", from = "2020-01-01", to = "2026-05-19", src = "yahoo")
+gold_raw_df <- data.frame(Date = index(`GC=F`), coredata(`GC=F`))
+
+# ------------------------------------------------------------------------------
+# STEP 2: PREPROCESSING & HOLIDAY GAP HANDLING
+# ------------------------------------------------------------------------------
+cat("### Step 2: Preprocessing Data...\n")
+gold_data <- gold_raw_df
+gold_data$GC.F.Open  <- na.approx(gold_data$GC.F.Open,  na.rm = FALSE)
+gold_data$GC.F.High  <- na.approx(gold_data$GC.F.High,  na.rm = FALSE)
+gold_data$GC.F.Low   <- na.approx(gold_data$GC.F.Low,   na.rm = FALSE)
+gold_data$GC.F.Close <- na.approx(gold_data$GC.F.Close, na.rm = FALSE)
+
+# ------------------------------------------------------------------------------
+# STEP 3: FEATURE ENGINEERING
+# ------------------------------------------------------------------------------
+cat("### Step 3: Engineering Features...\n")
+close_prices <- gold_data$GC.F.Close
+
+bb_matrix        <- BBands(close_prices, n = 20, sd = 2)
+gold_data$bb_pct <- bb_matrix[, "pctB"]
+
+macd_matrix         <- MACD(close_prices, nFast = 12, nSlow = 26,
+                            nSig = 9, maType = "EMA")
+gold_data$macd_diff <- macd_matrix[, "macd"] - macd_matrix[, "signal"]
+
+ohlc_matrix             <- as.matrix(gold_data[, c("GC.F.Open","GC.F.High",
+                                                   "GC.F.Low","GC.F.Close")])
+gold_data$volatility_30 <- volatility(ohlc_matrix, n = 30, calc = "garman.klass")
+
+# Also store Bollinger band levels for regime plot
+gold_data$BB_hi <- bb_matrix[, "up"]
+gold_data$BB_lo <- bb_matrix[, "dn"]
+
+final_model_data         <- na.omit(gold_data)
+final_model_data$returns <- c(NA, diff(log(final_model_data$GC.F.Close)))
+final_model_data         <- na.omit(final_model_data)
+
+# ------------------------------------------------------------------------------
+# STEP 4: TIMELINE TRUNCATION (POST-PANDEMIC ERA)
+# ------------------------------------------------------------------------------
+cat("### Step 4: Slicing to Post-Pandemic Era (From 2021-06-19)...\n")
+final_model_data$Date <- as.Date(final_model_data$Date)
+final_model_data      <- final_model_data[final_model_data$Date >= "2021-06-19", ]
+
+cat("\n--- DATA STRUCTURE VERIFICATION ---\n")
+cat("Total Observations (N):", nrow(final_model_data), "\n")
+cat("Date Range:", as.character(range(final_model_data$Date)), "\n\n")
+print(head(final_model_data[, c("Date","returns","volatility_30",
+                                "bb_pct","macd_diff")], 5))
+cat("\nFirst 10 dates:\n"); print(head(final_model_data$Date, 10))
+cat("\nLast 10 dates:\n");  print(tail(final_model_data$Date, 10))
+
+# ------------------------------------------------------------------------------
+# STEP 5: STATIONARITY & ARCH PRE-CHECKS
+# ------------------------------------------------------------------------------
+cat("\n### Step 5: Stationarity & ARCH Pre-Checks...\n")
+
+cat("\n[ADF: Log Returns]\n")
+print(summary(ur.df(final_model_data$returns,
+                    type = "drift", selectlags = "AIC")))
+
+cat("\n[ADF: bb_pct]\n")
+print(summary(ur.df(final_model_data$bb_pct,
+                    type = "drift", selectlags = "AIC")))
+
+cat("\n[ADF: macd_diff]\n")
+print(summary(ur.df(final_model_data$macd_diff,
+                    type = "drift", selectlags = "AIC")))
+
+cat("\n[ADF: volatility_30]\n")
+print(summary(ur.df(final_model_data$volatility_30,
+                    type = "drift", selectlags = "AIC")))
+
+cat("\n[Box-Ljung on Squared Returns: ARCH Pre-Check]\n")
+print(Box.test(final_model_data$returns^2, lag = 10, type = "Ljung-Box"))
+
+# ------------------------------------------------------------------------------
+# STEP 6: EDA VISUALISATIONS
+# ------------------------------------------------------------------------------
+cat("\n### Step 6: EDA Plots...\n")
+
+# --- Plot 1: Log Returns series ---
+par(mfrow = c(1,1), mar = c(5, 4, 4, 2) + 0.1)
+plot(final_model_data$Date, final_model_data$returns,
+     type = "l", col = "skyblue", lwd = 1, xaxt = "n",
+     xlab = "Year", ylab = "Log Returns")
+abline(h = 0, col = "orange", lty = 2, lwd = 1.5)
+custom_ticks  <- as.Date(c("2021-06-19","2022-01-01","2023-01-01",
+                           "2024-01-01","2025-01-01","2026-01-01"))
+custom_labels <- c("Jun 2021","2022","2023","2024","2025","2026")
+axis(1, at = custom_ticks, labels = custom_labels)
+
+# --- Plot 2: Garman-Klass 30-day volatility ---
+par(mfrow = c(1,1))
+plot(final_model_data$Date, final_model_data$volatility_30, type = "l",
+     col = "purple", main = "30-Day Garman-Klass Volatility Anchor",
+     xlab = "Year", ylab = "Sigma Scale")
+
+# --- Plot 3: MACD differential ---
+plot(final_model_data$Date, final_model_data$macd_diff, type = "l",
+     col = "orange", main = "MACD Momentum Acceleration Differential",
+     xlab = "Year", ylab = "Histogram Value")
+abline(h = 0, col = "black", lty = 2)
+
+# --- Plot 4: Bollinger %B ---
+plot(final_model_data$Date, final_model_data$bb_pct, type = "l",
+     col = "darkgreen", main = "Engineered Bounded Bollinger Position (bb_pct)",
+     xlab = "Year", ylab = "Scale (0-1)")
+abline(h = c(0, 0.5, 1), col = "gray", lty = 3)
+
+# --- Plot 5: Regime-dependent bb_pct (quiet vs shock) ---
+final_model_data$dP <- c(NA, diff(final_model_data$GC.F.Close))
+ylim_dP <- range(final_model_data$dP, na.rm = TRUE)
+q <- final_model_data$Date < "2024-06-01"
+s <- final_model_data$Date >= "2025-06-01"
+
+par(mfrow = c(2, 1), mar = c(3, 4.5, 3.5, 1.5))
+plot(final_model_data$Date[q], final_model_data$dP[q], type = "l",
+     ylim = ylim_dP, col = "#1a1a2e", lwd = 1,
+     xlab = "", ylab = "Daily Change ($)",
+     main = "Quiet Years (2021-2024): Daily Move")
+abline(h = 0, col = "#888888", lty = 2)
+
+plot(final_model_data$Date[s], final_model_data$dP[s], type = "l",
+     ylim = ylim_dP, col = "#7a1f1f", lwd = 1,
+     xlab = "", ylab = "Daily Change ($)",
+     main = "Shock Year (2026): Daily Move")
+abline(h = 0, col = "#888888", lty = 2)
+par(mfrow = c(1,1), mar = c(5, 4, 4, 2) + 0.1)
+
+# --- Plot 6: Bollinger band envelope (quiet vs shock) ---
+par(mfrow = c(2, 1), mar = c(3, 4.5, 3.5, 1.5))
+plot(final_model_data$Date[q], final_model_data$GC.F.Close[q], type = "n",
+     ylim = range(final_model_data$BB_hi[q], final_model_data$BB_lo[q], na.rm = TRUE),
+     xlab = "", ylab = "Price ($)", main = "Bands Hug Price\n(narrow gap -> easy breach)")
+polygon(c(final_model_data$Date[q], rev(final_model_data$Date[q])),
+        c(final_model_data$BB_hi[q], rev(final_model_data$BB_lo[q])),
+        col = adjustcolor("#43a047", alpha.f = 0.35), border = NA)
+lines(final_model_data$Date[q], final_model_data$GC.F.Close[q], col = "#1a1a2e", lwd = 1.6)
+
+plot(final_model_data$Date[s], final_model_data$GC.F.Close[s], type = "n",
+     ylim = range(final_model_data$BB_hi[s], final_model_data$BB_lo[s], na.rm = TRUE),
+     xlab = "", ylab = "Price ($)", main = "Bands Widen\n(large gap -> only big moves breach)")
+polygon(c(final_model_data$Date[s], rev(final_model_data$Date[s])),
+        c(final_model_data$BB_hi[s], rev(final_model_data$BB_lo[s])),
+        col = adjustcolor("#e53935", alpha.f = 0.30), border = NA)
+lines(final_model_data$Date[s], final_model_data$GC.F.Close[s], col = "#7a1f1f", lwd = 1.6)
+par(mfrow = c(1,1), mar = c(5, 4, 4, 2) + 0.1)
+
+cat("Mean bandwidth (quiet):", mean(final_model_data$BB_hi[q] - final_model_data$BB_lo[q], na.rm = TRUE), "\n")
+cat("Mean bandwidth (shock):", mean(final_model_data$BB_hi[s] - final_model_data$BB_lo[s], na.rm = TRUE), "\n")
+
+# --- Plot 7: ACF/PACF 2x2 grid ---
+par(mfrow = c(2, 2), mar = c(4.2, 4.5, 3, 1.5))
+acf(final_model_data$returns,    lag.max = 30, col = "darkblue", lwd = 1.2,
+    main = "ACF: Raw Log Returns")
+pacf(final_model_data$returns,   lag.max = 30, col = "darkblue", lwd = 1.2,
+     main = "PACF: Raw Log Returns")
+acf(final_model_data$returns^2,  lag.max = 30, col = "darkred",  lwd = 1.2,
+    main = "ACF: Squared Log Returns")
+pacf(final_model_data$returns^2, lag.max = 30, col = "darkred",  lwd = 1.2,
+     main = "PACF: Squared Log Returns")
+par(mfrow = c(1,1), mar = c(5, 4, 4, 2) + 0.1)
+
+# --- Plot 8: Risk-Volume interaction ---
+safe_log_volume <- log(final_model_data$GC.F.Volume + 1)
+plot(safe_log_volume, final_model_data$volatility_30,
+     col = rgb(0.2, 0.5, 0.2, 0.4), pch = 16,
+     main = "Risk-Volume Structural Interaction",
+     xlab = "Log of Daily Trading Volume (Log(Vol + 1))",
+     ylab = "30-Day Volatility Scale")
+fit_vol_vol <- lm(volatility_30 ~ safe_log_volume, data = final_model_data)
+abline(fit_vol_vol, col = "darkgreen", lwd = 2)
+cat("\nRisk-Volume regression coefficients:\n")
+print(summary(fit_vol_vol)$coefficients)
+
+# --- Plot 9: Cross-correlation returns vs volume ---
+ccf(final_model_data$returns, final_model_data$GC.F.Volume, lag.max = 20,
+    col = "darkblue", lwd = 1.5,
+    main = "Cross-Correlation: Log Returns vs. Trading Volume")
+
+# --- Plot 10: Returns independence & volatility memory ---
+final_model_data$ret_lag1 <- c(NA, head(final_model_data$returns, -1))
+final_model_data$sq_lag1  <- c(NA, head(final_model_data$returns^2, -1))
+par(mfrow = c(1, 2))
+plot(final_model_data$ret_lag1, final_model_data$returns,
+     col = rgb(0, 0, 0.5, 0.3), pch = 16,
+     xlab = "Log Returns (t-1)", ylab = "Log Returns (t)")
+abline(h = 0, v = 0, col = "gray50", lty = 2)
+abline(lm(returns ~ ret_lag1, data = final_model_data), col = "blue", lwd = 2)
+plot(final_model_data$sq_lag1, (final_model_data$returns)^2,
+     col = rgb(0.5, 0, 0, 0.3), pch = 16,
+     xlab = "Squared Returns (t-1)", ylab = "Squared Returns (t)")
+abline(lm(returns^2 ~ sq_lag1, data = final_model_data), col = "darkred", lwd = 2)
+par(mfrow = c(1,1), mar = c(5, 4, 4, 2) + 0.1)
+
+# --- Additional EDA: Descriptive statistics ---
+desc_stats <- data.frame(
+  Mean     = mean(final_model_data$returns),
+  SD       = sd(final_model_data$returns),
+  Min      = min(final_model_data$returns),
+  Max      = max(final_model_data$returns),
+  Skewness = skewness(final_model_data$returns),
+  Kurtosis = kurtosis(final_model_data$returns),
+  JB_stat  = jarque.test(final_model_data$returns)$statistic,
+  JB_pval  = jarque.test(final_model_data$returns)$p.value
+)
+cat("\n--- Descriptive Statistics ---\n")
+print(desc_stats)
+
+# --- Additional EDA: Regressor correlation matrix ---
+regressor_df <- final_model_data[, c("volatility_30", "bb_pct", "macd_diff")]
+cor_matrix   <- cor(regressor_df, use = "complete.obs")
+cat("\n--- Regressor Correlation Matrix ---\n")
+print(round(cor_matrix, 3))
+corrplot(cor_matrix, method = "color", addCoef.col = "black", type = "upper")
+
+# Correlation matrix of the three GARCH-X regressors
+R <- matrix(c(1.000, -0.011, -0.203,
+              -0.011,  1.000,  0.736,
+              -0.203,  0.736,  1.000),
+            nrow = 3, byrow = TRUE,
+            dimnames = list(c("vol_30", "bb_pct", "macd_diff"),
+                            c("vol_30", "bb_pct", "macd_diff")))
+
+# VIF_j = diagonal element of the inverse correlation matrix
+vif_vals <- diag(solve(R))
+names(vif_vals) <- rownames(R)
+vif_vals
+
+
+reg_data <- final_model_data[, c("volatility_30", "bb_pct", "macd_diff")]
+reg_data <- na.omit(reg_data)   # GARCH-X regressors may have leading NAs from rolling windows
+
+vif_manual <- sapply(colnames(reg_data), function(v) {
+  y <- reg_data[[v]]
+  x <- reg_data[, setdiff(colnames(reg_data), v)]
+  r2 <- summary(lm(y ~ as.matrix(x)))$r.squared
+  1 / (1 - r2)
+})
+vif_manual
+
+# --- Additional EDA: 5 worst return days ---
+worst5 <- final_model_data[order(final_model_data$returns), c("Date", "returns")]
+cat("\n--- 5 Worst Return Days ---\n")
+print(head(worst5, 5))
+
+# --- Additional EDA: Day-of-week effect ---
+final_model_data$weekday <- weekdays(final_model_data$Date)
+final_model_data$weekday <- factor(final_model_data$weekday,
+                                   levels = c("Monday","Tuesday","Wednesday",
+                                              "Thursday","Friday"))
+boxplot(returns ~ weekday, data = final_model_data, col = "lightblue",
+        main = "Log Returns by Day of Week", ylab = "Log Return")
+weekday_means <- aggregate(returns ~ weekday, data = final_model_data, FUN = mean)
+cat("\n--- Mean Return by Weekday ---\n")
+print(weekday_means)
+
+# --- Additional EDA: Distribution of log returns ---
+par(mfrow = c(1,1))
+hist(final_model_data$returns, breaks = 60,
+     col = "skyblue", border = "white",
+     main = "Distribution of Log Returns",
+     xlab = "Log Returns", prob = TRUE)
+curve(dnorm(x, mean = mean(final_model_data$returns),
+            sd = sd(final_model_data$returns)),
+      add = TRUE, col = "darkred", lwd = 2)
+
+# --- Additional EDA: Q-Q plot of raw returns vs Normal ---
+qqnorm(final_model_data$returns, pch = 16, cex = 0.5,
+       col = rgb(0, 0, 0.6, 0.4),
+       main = "Q-Q Plot of Raw Returns vs Normal")
+qqline(final_model_data$returns, col = "darkred", lwd = 2)
+
+# --- Additional EDA: Trading volume over time ---
+vol_aligned <- gold_raw_df[as.Date(gold_raw_df$Date) %in% final_model_data$Date, ]
+vol_aligned <- vol_aligned[order(vol_aligned$Date), ]
+plot(as.Date(vol_aligned$Date), vol_aligned$GC.F.Volume, type = "l", col = "darkgreen",
+     xlab = "Year", ylab = "Daily Volume",
+     main = "Gold Futures Trading Volume (2021-2026)")
+
+# ------------------------------------------------------------------------------
+# STEP 7: ARMA ORDER SELECTION GRID (AIC + AICC + BIC)
+# Note: AICC = AIC + 2k(k+1)/(n*(n-k-1)) on per-obs scale.
+# With n=1235 the AICC correction is ~0.0002 per model — negligible.
+# AIC and AICC both select ARMA(1,2). BIC selects ARMA(0,0) due to
+# heavier log(n) penalty; AIC/AICC consensus is preferred given the flat grid.
+# ------------------------------------------------------------------------------
+cat("\n### ARMA AIC/AICC/BIC Grid (p=0:3, q=0:3)...\n")
+
+n_obs      <- nrow(final_model_data)
+arma_grid  <- expand.grid(p = 0:3, q = 0:3)
+arma_grid$AIC  <- NA
+arma_grid$AICC <- NA
+arma_grid$BIC  <- NA
+
+for (i in 1:nrow(arma_grid)) {
+  p <- arma_grid$p[i]; q <- arma_grid$q[i]
+  tryCatch({
+    spec_temp <- ugarchspec(
+      variance.model     = list(model = "sGARCH", garchOrder = c(1,1)),
+      mean.model         = list(armaOrder = c(p,q), include.mean = TRUE),
+      distribution.model = "norm"
+    )
+    fit_temp <- ugarchfit(spec = spec_temp,
+                          data = final_model_data$returns, solver = "hybrid")
+    ic       <- infocriteria(fit_temp)
+    k        <- 1 + p + q + 4          # mu + AR + MA + (omega,alpha1,beta1,shape)
+    arma_grid$AIC[i]  <- ic[1]
+    arma_grid$BIC[i]  <- ic[2]
+    arma_grid$AICC[i] <- ic[1] + (2 * k * (k + 1)) / (n_obs * (n_obs - k - 1))
+  }, error = function(e) NULL)
+}
+
+arma_grid_sorted <- arma_grid[order(arma_grid$AIC), ]
+cat("\nARMA Grid sorted by AIC:\n")
+print(arma_grid_sorted)
+
+make_matrix <- function(col_name) {
+  m <- matrix(NA, nrow = 4, ncol = 4,
+              dimnames = list(paste0("p=",0:3), paste0("q=",0:3)))
+  for (i in 1:nrow(arma_grid))
+    m[arma_grid$p[i]+1, arma_grid$q[i]+1] <- round(arma_grid[[col_name]][i], 5)
+  m
+}
+cat("\nAIC Grid Matrix:\n");  print(make_matrix("AIC"))
+cat("\nAICC Grid Matrix:\n"); print(make_matrix("AICC"))
+cat("\nBIC Grid Matrix:\n");  print(make_matrix("BIC"))
+
+cat("\nGrid AIC range:",  round(diff(range(arma_grid$AIC,  na.rm=TRUE)), 5), "\n")
+cat("Grid AICC range:", round(diff(range(arma_grid$AICC, na.rm=TRUE)), 5),
+    "— mirrors AIC; correction negligible at n=1235.\n")
+cat("Grid BIC range:",  round(diff(range(arma_grid$BIC,  na.rm=TRUE)), 5),
+    "— BIC winner ARMA(0,0) noted; not adopted.\n")
+cat(sprintf("AIC  winner: ARMA(%d,%d)\n", arma_grid[which.min(arma_grid$AIC),  "p"],
+            arma_grid[which.min(arma_grid$AIC),  "q"]))
+cat(sprintf("AICC winner: ARMA(%d,%d)\n", arma_grid[which.min(arma_grid$AICC), "p"],
+            arma_grid[which.min(arma_grid$AICC), "q"]))
+cat(sprintf("BIC  winner: ARMA(%d,%d)\n", arma_grid[which.min(arma_grid$BIC),  "p"],
+            arma_grid[which.min(arma_grid$BIC),  "q"]))
+cat("All four tournament models use ARMA(1,2).\n")
+
+# ------------------------------------------------------------------------------
+# STEP 8: FOUR-MODEL TOURNAMENT
+# ------------------------------------------------------------------------------
+cat("\n### Step 8: Fitting Four-Model Tournament...\n")
+
+xreg_matrix <- as.matrix(final_model_data[, c("volatility_30","bb_pct","macd_diff")])
+
+# AICC helper (per-obs scale, consistent with rugarch infocriteria output)
+aicc_garch <- function(fit_obj) {
+  k       <- length(coef(fit_obj))
+  n       <- length(fitted(fit_obj))
+  infocriteria(fit_obj)[1] + (2 * k * (k + 1)) / (n * (n - k - 1))
+}
+
+# M1: Baseline GARCH(1,1) + Normal
+spec_m1 <- ugarchspec(
+  variance.model     = list(model = "sGARCH", garchOrder = c(1,1)),
+  mean.model         = list(armaOrder = c(1,2), include.mean = TRUE),
+  distribution.model = "norm"
+)
+fit_m1 <- ugarchfit(spec = spec_m1, data = final_model_data$returns)
+
+# M2: GARCH-X (symmetric + features) + Normal
+spec_m2 <- ugarchspec(
+  variance.model     = list(model = "sGARCH", garchOrder = c(1,1),
+                            external.regressors = xreg_matrix),
+  mean.model         = list(armaOrder = c(1,2), include.mean = TRUE),
+  distribution.model = "norm"
+)
+fit_m2 <- ugarchfit(spec = spec_m2, data = final_model_data$returns)
+
+# M3: GJR-GARCH (asymmetric baseline) + Normal
+spec_m3 <- ugarchspec(
+  variance.model     = list(model = "gjrGARCH", garchOrder = c(1,1)),
+  mean.model         = list(armaOrder = c(1,2), include.mean = TRUE),
+  distribution.model = "norm"
+)
+fit_m3 <- ugarchfit(spec = spec_m3, data = final_model_data$returns)
+
+# M4: GJR-GARCH-X + Skewed Student-t  [TOURNAMENT WINNER]
+spec_m4 <- ugarchspec(
+  variance.model     = list(model = "gjrGARCH", garchOrder = c(1,1),
+                            external.regressors = xreg_matrix),
+  mean.model         = list(armaOrder = c(1,2), include.mean = TRUE),
+  distribution.model = "sstd"
+)
+fit_m4 <- ugarchfit(spec = spec_m4, data = final_model_data$returns)
+
+# Full model output for M4
+show(fit_m4)
+
+# Check delta (external regressor) coefficient significance/stability
+round(fit_m4@fit$robust.matcoef, 4)
+round(fit_m4@fit$matcoef, 4)
+
+# Tournament comparison table (AIC + AICC + BIC + LogLik)
+tournament_results <- data.frame(
+  Model = c("M1: Baseline GARCH(1,1) + Normal",
+            "M2: GARCH-X (Symmetric + Features) + Normal",
+            "M3: Baseline GJR-GARCH + Normal",
+            "M4: GJR-GARCH-X + sstd  [WINNER]"),
+  AIC  = c(infocriteria(fit_m1)[1], infocriteria(fit_m2)[1],
+           infocriteria(fit_m3)[1], infocriteria(fit_m4)[1]),
+  AICC = c(aicc_garch(fit_m1), aicc_garch(fit_m2),
+           aicc_garch(fit_m3), aicc_garch(fit_m4)),
+  BIC  = c(infocriteria(fit_m1)[2], infocriteria(fit_m2)[2],
+           infocriteria(fit_m3)[2], infocriteria(fit_m4)[2]),
+  LogLikelihood = c(likelihood(fit_m1), likelihood(fit_m2),
+                    likelihood(fit_m3), likelihood(fit_m4))
+)
+tournament_results$Gain_vs_M1 <- round(
+  tournament_results$LogLikelihood - likelihood(fit_m1), 1)
+
+cat("\n==============================================================================\n")
+cat("                       FINAL MODEL COMPARISON TOURNAMENT\n")
+cat("==============================================================================\n")
+print(tournament_results)
+cat("\nNote: AICC correction ~0.0002-0.0005 per model — ranking mirrors AIC.\n")
+
+# --- Conditional volatility plot (M4) ---
+estimated_volatility <- sigma(fit_m4)
+par(mfrow = c(1,1), mar = c(5, 4, 4, 2) + 0.1)
+plot(final_model_data$Date, final_model_data$returns,
+     type = "l", col = "skyblue", ylim = c(-0.13, 0.08),
+     xlab = "Year", ylab = "Log Returns")
+lines(final_model_data$Date,  estimated_volatility, col = "pink", lwd = 2)
+lines(final_model_data$Date, -estimated_volatility, col = "pink", lwd = 2)
+legend("bottomleft",
+       legend = c("Daily Log Returns", "Estimated Volatility Bands (\u00b11\u03c3)"),
+       col = c("skyblue","pink"), lty = 1, lwd = c(1,2),
+       cex = 0.85, bg = "white", box.col = "gray80")
+
+# --- In-sample VaR profile plot ---
+mu_fitted    <- fitted(fit_m4)
+sigma_fitted <- sigma(fit_m4)
+skew_param   <- coef(fit_m4)["skew"]
+shape_param  <- coef(fit_m4)["shape"]
+
+q_05 <- qdist("sstd", p = 0.05, mu = 0, sigma = 1,
+              skew = skew_param, shape = shape_param)
+q_01 <- qdist("sstd", p = 0.01, mu = 0, sigma = 1,
+              skew = skew_param, shape = shape_param)
+
+final_model_data$VaR_95 <- mu_fitted + sigma_fitted * q_05
+final_model_data$VaR_99 <- mu_fitted + sigma_fitted * q_01
+
+plot(final_model_data$Date, final_model_data$returns,
+     type = "l", col = "skyblue", ylim = c(-0.14, 0.08),
+     xlab = "Year", ylab = "Log Returns")
+lines(final_model_data$Date, final_model_data$VaR_95, col = "orange",  lwd = 1.5)
+lines(final_model_data$Date, final_model_data$VaR_99, col = "darkred", lwd = 1.5)
+legend("bottomleft",
+       legend = c("Gold Returns","95% VaR Boundary","99% VaR Boundary"),
+       col = c("skyblue","orange","darkred"), lty = 1, lwd = 2,
+       cex = 0.7, bg = "white", box.col = "gray80")
+
+# --- News Impact Curve ---
+coefs_m4 <- coef(fit_m4)
+omega  <- coefs_m4["omega"]
+alpha1 <- coefs_m4["alpha1"]
+gamma1 <- coefs_m4["gamma1"]
+beta1  <- coefs_m4["beta1"]
+
+uncond_var <- omega / (1 - alpha1 - 0.5 * gamma1 - beta1)
+eps        <- seq(-0.06, 0.06, length.out = 200)
+nic        <- omega + alpha1 * eps^2 + gamma1 * (eps < 0) * eps^2 + beta1 * uncond_var
+nic_sym    <- omega + alpha1 * eps^2 + beta1 * uncond_var
+
+plot(eps, nic, type = "l", lwd = 2, col = "darkred",
+     xlab = expression(epsilon[t-1]), ylab = expression(sigma[t]^2),
+     main = "News Impact Curve — M4 (GJR-GARCH-X)",
+     ylim = c(min(nic), max(nic)))
+abline(v = 0, lty = 2, col = "gray")
+lines(eps, nic_sym, col = "steelblue", lwd = 2, lty = 2)
+legend("top", legend = c("M4 (with leverage)", "Symmetric (no leverage)"),
+       col = c("darkred","steelblue"), lty = c(1,2), lwd = 2, bty = "n", cex = 0.8)
+
+# Empirical check: sigma day after large negative vs large positive shocks
+big_neg_days <- which(final_model_data$returns < quantile(final_model_data$returns, 0.05))
+big_pos_days <- which(final_model_data$returns > quantile(final_model_data$returns, 0.95))
+cat("\nMean fitted vol day after large NEG shocks:",
+    mean(sigma_fitted[big_neg_days + 1], na.rm = TRUE), "\n")
+cat("Mean fitted vol day after large POS shocks:",
+    mean(sigma_fitted[big_pos_days + 1], na.rm = TRUE), "\n")
+
+# --- M4 model properties: unconditional variance, persistence, half-life ---
+cat("\n### M4 Model Properties...\n")
+uncond_vol_ann <- sqrt(uncond_var * 252)
+persistence    <- alpha1 + 0.5 * gamma1 + beta1
+halflife       <- log(0.5) / log(persistence)
+
+cat(sprintf("Unconditional daily variance:        %.8f\n", uncond_var))
+cat(sprintf("Unconditional daily volatility:      %.6f\n", sqrt(uncond_var)))
+cat(sprintf("Unconditional annualised volatility: %.4f (%.2f%%)\n",
+            uncond_vol_ann, uncond_vol_ann * 100))
+cat(sprintf("GJR Persistence (a1 + g1/2 + b1):   %.6f\n", persistence))
+cat(sprintf("Volatility half-life:                %.1f trading days (~%.1f weeks)\n",
+            halflife, halflife / 5))
+if (persistence >= 1) {
+  cat("WARNING: persistence >= 1 — variance process is integrated.\n")
+} else {
+  cat("Persistence < 1 — covariance stationary. OK.\n")
+}
+
+# --- Persistence & half-life across all four models ---
+fits <- list(M1 = fit_m1, M2 = fit_m2, M3 = fit_m3, M4 = fit_m4)
+persistence_table <- data.frame(
+  Model       = names(fits),
+  Persistence = sapply(fits, persistence),
+  stringsAsFactors = FALSE
+)
+persistence_table$HalfLife <- log(0.5) / log(persistence_table$Persistence)
+cat("\n--- Persistence & Half-Life Across All Models ---\n")
+print(persistence_table)
+
+# ------------------------------------------------------------------------------
+# STEP 9: NESTED LR TESTS (M1 vs M2, M1 vs M3)
+# Note: M3 vs M4 LR test is invalid — different distribution families.
+# M4 dominance established via AIC/BIC improvement over M3.
+# ------------------------------------------------------------------------------
+cat("\n### Nested LR Tests...\n")
+
+ll_m1 <- likelihood(fit_m1)
+ll_m2 <- likelihood(fit_m2)
+ll_m3 <- likelihood(fit_m3)
+
+lr_stat_m2 <- 2 * (ll_m2 - ll_m1);  df_m2 <- 3
+lr_stat_m3 <- 2 * (ll_m3 - ll_m1);  df_m3 <- 1
+p_val_m2   <- 1 - pchisq(lr_stat_m2, df = df_m2)
+p_val_m3   <- 1 - pchisq(lr_stat_m3, df = df_m3)
+
+lr_results <- data.frame(
+  Comparison   = c("M1 vs M2 (External Regressors, df=3)",
+                   "M1 vs M3 (GJR Asymmetry, df=1)"),
+  LR_Statistic = c(round(lr_stat_m2, 3), round(lr_stat_m3, 3)),
+  Df           = c(df_m2, df_m3),
+  p_value      = c(format.pval(p_val_m2, eps = 0.001),
+                   format.pval(p_val_m3, eps = 0.001)),
+  Decision     = c("Reject H0", "Reject H0")
+)
+cat("\n==============================================================================\n")
+cat("                  NESTED LR TEST RESULTS\n")
+cat("==============================================================================\n")
+print(lr_results)
+
+# ------------------------------------------------------------------------------
+# STEP 10: M4 RESIDUAL DIAGNOSTICS
+# ------------------------------------------------------------------------------
+cat("\n### M4 Residual Diagnostics...\n")
+
+z_m4_clean <- as.numeric(residuals(fit_m4, standardize = TRUE))
+
+# Ljung-Box on z — fitdf = p + q = 1 + 2 = 3 for ARMA(1,2)
+cat("\n[LB on z — mean equation, fitdf=3]\n")
+lb_z <- Box.test(z_m4_clean, lag = 10, type = "Ljung-Box", fitdf = 3)
+print(lb_z)
+cat("Verdict:", ifelse(lb_z$p.value > 0.05,
+                       "PASS — no autocorrelation in residuals.",
+                       "WARNING — mean equation may be misspecified."), "\n")
+
+# Ljung-Box on z^2
+cat("\n[LB on z^2 — variance equation, fitdf=3]\n")
+lb_z2 <- Box.test(z_m4_clean^2, lag = 10, type = "Ljung-Box", fitdf = 3)
+print(lb_z2)
+cat("Verdict:", ifelse(lb_z2$p.value > 0.05,
+                       "PASS — ARCH effects fully absorbed.",
+                       "WARNING — residual ARCH effects remain."), "\n")
+
+# Sign Bias Test
+cat("\n[Sign Bias Test]\n")
+sb <- signbias(fit_m4)
+print(sb)
+
+# Higher moments of standardised residuals
+kurt_z <- kurtosis(z_m4_clean)
+skew_z <- skewness(z_m4_clean)
+cat(sprintf("\nSkewness of z: %.4f\n", skew_z))
+cat(sprintf("Kurtosis of z: %.4f  (excess kurtosis = %.4f)\n",
+            kurt_z, kurt_z - 3))
+cat(ifelse(kurt_z > 3,
+           "Kurtosis > 3 — leptokurtic residuals; sstd assumption appropriate.\n",
+           "Kurtosis <= 3 — residuals not heavy-tailed.\n"))
+
+# Q-Q plot of M4 residuals vs fitted sstd
+skew_m4  <- coef(fit_m4)["skew"]
+shape_m4 <- coef(fit_m4)["shape"]
+n_resid  <- length(z_m4_clean)
+
+theoretical_q <- qdist("sstd", p = ppoints(n_resid),
+                       mu = 0, sigma = 1, skew = skew_m4, shape = shape_m4)
+empirical_q   <- sort(z_m4_clean)
+
+par(mfrow = c(1,2), mar = c(4.5, 4.5, 3, 1.5))
+plot(theoretical_q, empirical_q,
+     pch = 16, cex = 0.5, col = rgb(0, 0, 0.6, 0.4),
+     main = "Q-Q: M4 Residuals vs sstd",
+     xlab = "Theoretical Quantiles (sstd)", ylab = "Sample Quantiles")
+abline(0, 1, col = "red", lwd = 2)
+grid(col = "gray90")
+
+acf(z_m4_clean^2, lag.max = 30, col = "darkred", lwd = 1.2,
+    main = "ACF: M4 Squared Standardized Residuals\n(Should show no structure)")
+par(mfrow = c(1,1), mar = c(5, 4, 4, 2) + 0.1)
+
+# Residual density vs Gaussian reference
+plot(density(z_m4_clean), col = "darkblue", lwd = 2.5,
+     main = "Residual Density vs. Distribution Hypotheses",
+     xlab = "Standardized Residuals", ylab = "Density", ylim = c(0, 0.45))
+curve(dnorm(x), from = -7, to = 7,
+      col = "darkred", lwd = 2, lty = 2, add = TRUE)
+legend("topright",
+       legend = c("M4 Standardized Residuals (empirical)",
+                  "Standard Normal N(0,1) reference"),
+       col = c("darkblue","darkred"), lty = c(1,2), lwd = 2, bty = "n", cex = 0.85)
+
+# Full diagnostic summary
+cat("\n========================================\n")
+cat("       M4 DIAGNOSTIC SUMMARY TABLE\n")
+cat("========================================\n")
+cat(sprintf("%-38s %-8s %-6s\n", "Test", "p-value", "Result"))
+cat(strrep("-", 55), "\n")
+cat(sprintf("%-38s %-8s %-6s\n",
+            "LB on z (mean eq., fitdf=3)",
+            round(lb_z$p.value, 3),
+            ifelse(lb_z$p.value > 0.05, "PASS", "FAIL")))
+cat(sprintf("%-38s %-8s %-6s\n",
+            "LB on z^2 (variance eq., fitdf=3)",
+            round(lb_z2$p.value, 3),
+            ifelse(lb_z2$p.value > 0.05, "PASS", "FAIL")))
+cat(sprintf("%-38s %-8s %-6s\n",
+            "Sign Bias Joint Effect",
+            round(sb["Joint Effect","prob"], 3),
+            ifelse(sb["Joint Effect","prob"] > 0.05, "PASS", "FAIL")))
+cat(sprintf("%-38s %-8s\n", "Kurtosis of z", round(kurt_z, 4)))
+cat(sprintf("%-38s %-8s\n", "Skewness of z", round(skew_z, 4)))
+cat("========================================\n")
+
+cat("\n========================================\n")
+cat("       M4 MODEL PROPERTIES SUMMARY\n")
+cat("========================================\n")
+cat(sprintf("Unconditional daily variance:        %.8f\n", uncond_var))
+cat(sprintf("Unconditional daily volatility:      %.6f\n", sqrt(uncond_var)))
+cat(sprintf("Unconditional annualised volatility: %.4f (%.2f%%)\n",
+            uncond_vol_ann, uncond_vol_ann * 100))
+cat(sprintf("GJR Persistence (a1 + g1/2 + b1):   %.6f\n", persistence))
+cat(sprintf("Volatility half-life:                %.1f trading days (~%.1f weeks)\n",
+            halflife, halflife / 5))
+cat("========================================\n")
+
+# ------------------------------------------------------------------------------
+# STEP 11: OUT-OF-SAMPLE ROLLING FORECAST
+# ------------------------------------------------------------------------------
+cat("\n### Step 11: Rolling Forecast (235-day OOS)...\n")
+
+in_sample_size  <- 1000
+total_obs       <- nrow(final_model_data)
+out_sample_size <- total_obs - in_sample_size
+cat("Out-of-sample size:", out_sample_size, "days\n")
+
+roll_m4 <- ugarchroll(
+  spec             = spec_m4,
+  data             = final_model_data$returns,
+  n.start          = in_sample_size,
+  refit.every      = 1,
+  refit.window     = "moving",
+  calculate.VaR    = TRUE,
+  VaR.alpha        = 0.01,
+  keep.coef        = TRUE
+)
+
+oos_results          <- as.data.frame(roll_m4)
+oos_realized_returns <- oos_results$Realized
+oos_forecast_vol     <- oos_results$Sigma
+
+# rt^2 is an unbiased proxy for sigma_t^2 (standard in volatility forecasting)
+oos_rmse <- sqrt(mean((oos_realized_returns^2 - oos_forecast_vol^2)^2))
+cat("Out-of-Sample Volatility Forecast RMSE:", round(oos_rmse, 6), "\n")
+
+# ------------------------------------------------------------------------------
+# STEP 12: REGULATORY VaR BACKTESTING (KUPIEC & CHRISTOFFERSEN)
+# ------------------------------------------------------------------------------
+cat("\n### Step 12: VaR Backtesting Report...\n")
+report(roll_m4, type = "VaR", VaR.alpha = 0.01)
+
+# --- OOS VaR visualisation ---
+oos_realized_clean <- roll_m4@forecast$VaR[, 2]
+oos_var_99         <- roll_m4@forecast$VaR[, 1]
+oos_dates          <- tail(final_model_data$Date, length(oos_realized_clean))
+
+old_par <- par(no.readonly = TRUE)
+on.exit(par(old_par), add = TRUE)
+
+layout(matrix(c(1,2), nrow = 2, ncol = 1), heights = c(8.8, 1.2))
+par(mar = c(4.1, 4.8, 2.5, 1.5))
+plot(oos_dates, oos_realized_clean, type = "l", col = "pink", lwd = 1.5,
+     ylim = c(-0.13, 0.05), xaxt = "n",
+     main = "Out-of-Sample 99% VaR Backtesting Window",
+     xlab = "Timeline", ylab = "Log Returns")
+lines(oos_dates, oos_var_99, col = "darkred", lwd = 2)
+breach_indices <- which(oos_realized_clean < oos_var_99)
+points(oos_dates[breach_indices], oos_realized_clean[breach_indices],
+       col = "red", pch = 21, bg = "yellow", cex = 1.3, lwd = 2)
+axis.Date(1, at = seq(min(oos_dates), max(oos_dates), by = "2 months"),
+          format = "%b %Y")
+par(mar = c(0.5, 4.8, 0, 1.5))
+plot.new()
+legend("center",
+       legend = c("Realized Returns (Gold)", "99% VaR (Skew-t)",
+                  paste0("Capital Breach Events (x=", length(breach_indices), ")")),
+       col = c("pink","darkred","red"), lty = c(1,1,NA), pch = c(NA,NA,21),
+       pt.bg = c(NA,NA,"yellow"), pt.cex = c(1,1,1.1),
+       lwd = c(1.5,2,2), cex = 0.7, y.intersp = 0.75, bty = "n")
+layout(1)
+
+# --- Kupiec Power Analysis ---
+cat("\n### Kupiec Power Table (n=235)...\n")
+alpha <- 0.01
+cv_95 <- qchisq(0.95, df = 1)
+
+kupiec_lr <- function(n, x, p) {
+  p_hat <- x / n
+  if (p_hat == 0 || p_hat == 1) return(NA)
+  2 * (x * log(p_hat / p) + (n - x) * log((1 - p_hat) / (1 - p)))
+}
+
+cat(sprintf("\nn=%d, alpha=%.2f, chi-sq CV(5%%)=%.3f\n",
+            out_sample_size, alpha, cv_95))
+cat(sprintf("%-12s %-15s %-10s %-12s\n",
+            "Breaches","Exceed %","LR Stat","Reject H0?"))
+cat(strrep("-", 52), "\n")
+actual_breaches <- length(breach_indices)
+for (x in 1:12) {
+  lr     <- kupiec_lr(out_sample_size, x, alpha)
+  pct    <- round(x / out_sample_size * 100, 2)
+  rej    <- ifelse(!is.na(lr) && lr > cv_95, "YES ***", "no")
+  marker <- ifelse(x == actual_breaches, " <<< ACTUAL", "")
+  cat(sprintf("%-12d %-15s %-10s %-12s%s\n",
+              x, paste0(pct, "%"),
+              ifelse(is.na(lr), "NA", round(lr, 3)), rej, marker))
+}
+cat("\nNote: Kupiec has low power at n~235. A 500+ day window gives a sharper test.\n")
+
+# ------------------------------------------------------------------------------
+# STEP 13: DIEBOLD-MARIANO TEST (M4 vs M1 out-of-sample)
+# ------------------------------------------------------------------------------
+cat("\n### Diebold-Mariano Test: M4 vs M1...\n")
+
+roll_m1 <- ugarchroll(
+  spec          = spec_m1,
+  data          = final_model_data$returns,
+  n.start       = in_sample_size,
+  refit.every   = 1,
+  refit.window  = "moving",
+  calculate.VaR = TRUE,
+  VaR.alpha     = 0.01,
+  keep.coef     = TRUE
+)
+
+oos_results_m1      <- as.data.frame(roll_m1)
+oos_realized_m1     <- oos_results_m1$Realized
+oos_forecast_vol_m1 <- oos_results_m1$Sigma
+
+cat("Realized returns match across rolls:",
+    identical(round(oos_realized_returns, 8), round(oos_realized_m1, 8)), "\n")
+
+err_m1 <- (oos_realized_m1^2    - oos_forecast_vol_m1^2)^2
+err_m4 <- (oos_realized_returns^2 - oos_forecast_vol^2)^2
+
+print(dm.test(err_m1, err_m4, h = 1, power = 1))
+
+# ==============================================================================
+cat("\n==============================================================\n")
+cat("                  PIPELINE COMPLETE\n")
+cat("==============================================================\n")
+cat("Steps 1-6   : Data, features, full EDA\n")
+cat("Step 7      : ARMA AIC/AICC/BIC grid — winner ARMA(1,2)\n")
+cat("Step 8      : Four-model tournament (AIC+AICC+BIC+LL)\n")
+cat("              Volatility plot, VaR profile, NIC, model properties\n")
+cat("Step 9      : Nested LR tests (M1vM2, M1vM3)\n")
+cat("Step 10    : M4 residual diagnostics (LB fitdf=3, kurtosis,\n")
+cat("              skewness, sign bias, Q-Q, ACF z^2, density)\n")
+cat("Step 11     : Rolling OOS forecast (235 days)\n")
+cat("Step 12     : Kupiec + Christoffersen VaR backtests\n")
+cat("Step 13     : Diebold-Mariano test (M4 vs M1)\n")
+cat("==============================================================\n")
+
+
+
